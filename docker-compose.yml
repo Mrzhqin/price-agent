@@ -1,0 +1,13 @@
+services:
+  dsh:
+    build: .
+    container_name: dsh-price-agent
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      # 缓存和种子表落盘：重启后预热过的数据还在
+      - ./data:/app/data
+    restart: unless-stopped
+    mem_limit: 512m
