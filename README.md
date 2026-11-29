@@ -1,25 +1,10 @@
 # 电子产品价格对比
 
-> 一个跑在 2 核 2G 小机器上的**最小形态 agent**（DSH 形态）：给它一个商品名，它自己决定去搜什么、去抓哪个页面，把「平台 — 价格」摆到你面前。
+> 仓库：**https://github.com/Mrzhqin/price-agent**
 >
-> 三个工具手写实现，不依赖任何付费 API：`web_search` · `web_fetch` · `price_compare`
+> 一个**最小形态 agent**：给它一个商品名，它自己决定搜什么、抓哪个页面，把「平台 — 价格」摆到你面前。
 
 ![界面](docs/screenshot-result.png)
-
----
-
-## 为什么做这个
-
-爬虫课的期末项目，老师的要求是「包含 web-search、web-fetch 工具的最小形态 agent」。
-
-我把「最小形态」理解成四件事，缺一不可：
-
-1. **工具是真的能用的** —— 不是返回假数据的 mock，真的去请求网页、真的解析 HTML。
-2. **循环是真的在转的** —— 模型看到结果会决定下一步，而不是固定走三步脚本。
-3. **失败是被处理过的** —— 反爬、超时、改版、抓不到价，每一种都有明确降级路径，不崩。
-4. **能当着人演示** —— 断网、没 API Key、老师随口报一个新机型，都不能当场翻车。
-
-所以这个项目的重点不在于「爬得多」，而在于**把不可靠的网页，变成可靠的结论**。
 
 ---
 
@@ -30,7 +15,7 @@ flowchart LR
     U["浏览器 / curl"] -->|SSE 流式| API["FastAPI<br/>/api/chat/stream"]
     API --> LOOP["Agent Loop<br/>想 → 做 → 看结果 → 再想"]
 
-    LOOP -->|"tool_call"| T1["web_search<br/>Bing → 360 失败切换"]
+    LOOP -->|"tool_call"| T1["web_search<br/>Bing + 360 并行"]
     LOOP -->|"tool_call"| T2["web_fetch<br/>剥壳 + 文本密度抽正文"]
     LOOP -->|"tool_call"| T3["price_compare<br/>种子表 → ZOL → 搜索兜底"]
 
@@ -48,6 +33,7 @@ flowchart LR
   ↓
 Agent 循环 step 1：调用 price_compare(product="iPhone 16 128G")
   ↓
+
   ├─ 种子表命中 → 直接抓 3 个中关村在线详情页
   ├─ 从页面抽出「京东 ¥5099 / 天猫 ¥5308 / Apple ¥7999」
   ├─ 按「型号 + 规格」分组，算同规格价差
@@ -55,13 +41,13 @@ Agent 循环 step 1：调用 price_compare(product="iPhone 16 128G")
 Agent 循环 step 2：模型拿到结果，生成结论 → 流式推给前端
 ```
 
-前端能看到每一步：**思考 → 调了什么工具、传了什么参数 → 返回了什么 → 最终结论**。这也是课上最容易讲清楚的部分。
+前端能看到每一步：**思考 → 调了什么工具、传了什么参数 → 返回了什么 → 最终结论**。
 
 ---
 
 ## 快速开始
 
-### 方式一：本机直接跑（推荐，2C2G 够用）
+### 方式一：本机直接跑（推荐）
 
 ```bash
 # 1. 建环境（Python 3.10+ 即可）
@@ -76,7 +62,7 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 cp .env.example .env
 
 # 3. 启动
-bash scripts/deploy.sh --check    # 先体检：Python/内存/端口/依赖，只看不动
+bash scripts/deploy.sh --check    # 先体检：Python/端口/依赖，只看不动
 bash scripts/deploy.sh            # 体检 + 装依赖 + 启动 + 端到端验证
 
 # 想装成开机自启的系统服务（需要 sudo）
@@ -125,7 +111,7 @@ bash scripts/smoke_test.sh
 
 ---
 
-## 三种演示场景（课上照着点）
+## 三种演示场景
 
 ### 场景 1：网页抓取 —— 证明 web_fetch 是真的
 
@@ -162,7 +148,7 @@ agent 先调 `web_search` 拿到结果列表（会显示用了哪个引擎、耗
 ```
 
 > 为什么一定要按规格分组？因为「小米15」和「小米15 Ultra」都是 12GB/256GB，
-> 混在一张表里比价，会得出「Ultra 比 小米15 还便宜」的荒唐结论。这个坑我踩过，代码里留了注释。
+> 混在一张表里比价，会得出「Ultra 比 小米15 还便宜」的荒唐结论。
 
 ---
 
@@ -200,7 +186,7 @@ agent 先调 `web_search` 拿到结果列表（会显示用了哪个引擎、耗
 | POST | `/api/chat/stream` | SSE 流式，前端用这个 |
 | POST | `/api/compare` | 跳过 agent 直接比价，排查抓取链路时用 |
 
-页面支持 `?q=商品名` 自动开跑，课上直接甩链接：
+页面支持 `?q=商品名` 自动开跑：
 
 ```
 http://<IP>:8000/?q=iPhone%2016%20128G
@@ -215,7 +201,7 @@ http://<IP>:8000/?q=iPhone%2016%20128G
 | **模型版** | `.env` 里配了 `LLM_API_KEY` | 真·LLM 驱动，模型自己决定调哪个工具、几次 |
 | **规则版** | 没配 Key / 配了 `FORCE_MOCK=1` | 规则识别意图，循环结构完全一样，只是「想」这一步换成规则 |
 
-规则版不是缩水版，是**保险丝**。课上最怕的是断网、欠费、模型抽风，规则版保证演示永远有输出。
+规则版不是缩水版，是**保险丝**：断网、欠费、模型异常时，规则版保证演示永远有输出。
 两种模式走的是同一套工具和同一套事件流，前端不用分情况处理。
 
 切换模型只改三行 `.env`，兼容任何 OpenAI 协议的服务：
@@ -230,11 +216,11 @@ LLM_MODEL=deepseek-chat
 
 ## 接入 Claude Code 风格的网关（Anthropic 协议）
 
-有些中转网关（比如 Claude Code 用的那种）只提供 **Anthropic Messages 协议** `/v1/messages`，
+有些中转网关只提供 **Anthropic Messages 协议** `/v1/messages`，
 没有 OpenAI 的 `/chat/completions`。项目内置了协议转换层，所以两种都能接，agent 循环不需要改。
 
 ```bash
-LLM_BASE_URL=http://8.148.145.113:3000
+LLM_BASE_URL=http://<网关地址>:3000
 LLM_API_KEY=sk-xxxxx
 LLM_MODEL=deepseek-v4.1-flash
 LLM_PROTOCOL=anthropic
@@ -264,13 +250,11 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST http://<网关>/v1/messages \
 
 ## 反爬这块踩过的坑
 
-这些不是理论，是这台机器上真实撞出来的：
-
 1. **ZOL 站内搜索长期 502/503** —— 所以做了「种子表 + site: 搜索 + 首页发现 + 分类列表页」四条备选入口，同一份数据换条路进去。
 2. **Bing 对中文长句会错误分词** —— 「小米15 报价」会被拆得面目全非，结果全是小米官网子域。所以 `web_search` 的 description 里明确写了「关键词越短越准」。
 3. **每个域名只留一条结果会霸屏** —— 早期版本搜「小米15」返回 6 条全是 `mi.com` 子域，后来放宽到同域 2 条。
 4. **详情页链接有绝对和相对两种写法** —— 只认绝对路径时，从系列页里一条机型都解析不出来。
-5. **详情页路径是按品类分目录的** —— 手机在 `/cell_phone/`，平板在 `/tablepc/`，笔记本在 `/notebook/`。早期正则写死 `cell_phone`，结果「iPad Air」这类商品一条链接都匹配不上、直接报「未抽到报价」。现在统一用 `/[a-z0-9_]+/index\d+\.shtml` 匹配，任何品类的详情页都认。
+5. **详情页路径是按品类分目录的** —— 手机在 `/cell_phone/`，平板在 `/tablepc/`，笔记本在 `/notebook/`。早期正则写死 `cell_phone`，结果「iPad Air」这类商品一条链接都匹配不上。现在统一用 `/[a-z0-9_]+/index\d+\.shtml` 匹配。
 6. **千分位价格会被截断** —— `\d{1,3}(?:,\d{3})*` 这种写法会把 `4699` 截成 `469`，必须拆成两个互斥分支。
 
 ---
@@ -287,16 +271,40 @@ price-agent/
 │   │   └── llm.py           # OpenAI 兼容客户端，只依赖 httpx
 │   ├── tools/
 │   │   ├── registry.py      # 工具注册表：schema 与执行同源
-│   │   ├── web_search.py    # 多引擎检索 + failover + 缓存
+│   │   ├── web_search.py    # 多引擎检索 + RRF 融合 + 缓存
 │   │   ├── web_fetch.py     # 抓取 + 正文抽取 + SSRF 防护
 │   │   └── price_parse.py   # 价格抽取四级兜底
 │   └── routers/chat.py      # SSE / 非流式 / 直连接口
 ├── web/index.html           # 单文件前端，无构建步骤
 ├── data/seeds.json          # 已知机型 → 详情页（演示保险）
 ├── tests/test_tools.py      # 离线单测，不依赖网络
-├── demo.ipynb               # 逐工具演示，方便对着学
+├── demo.ipynb               # 逐工具演示
 └── scripts/                 # 启动 / 冒烟测试
 ```
+
+---
+
+## 五分钟验收
+
+拿到仓库后，按这四步就能判断它是真跑得起来，还是只有一具空壳：
+
+```bash
+git clone https://github.com/Mrzhqin/price-agent && cd price-agent
+python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
+python3 -m pytest -q          # 预期 23 passed
+python3 -m app.cli --rule     # 输入「iPad Air 各平台多少钱」，约 1 秒出三家报价
+```
+
+**不配 `.env` 也能跑**，会自动降级到规则版（关键词路由，不调模型、不花 token）。
+
+想看多引擎融合的实际效果：
+
+```bash
+python3 -c "import asyncio; from app.tools.web_search import web_search; r=asyncio.run(web_search('FastAPI 依赖注入')); print(r['engines_used'], r['fusion'], r['count'])"
+# 预期：['bing', 'so360'] rrf 10
+```
+
+两个引擎都出现在列表里、融合方式是 `rrf`，才说明是并行融合而不是单引擎兜底。
 
 ---
 
