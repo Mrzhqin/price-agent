@@ -1,0 +1,22 @@
+{
+  "_comment": "已知机型 → 中关村在线详情页。搜索接口被限流时直接走这张表，课上演示不会因为反爬翻车。新增机型只要把 detail 链接补进来。",
+  "iPhone 16": [
+    "https://detail.zol.com.cn/cell_phone/index1950439.shtml",
+    "https://detail.zol.com.cn/cell_phone/index2105467.shtml",
+    "https://detail.zol.com.cn/cell_phone/index2105468.shtml"
+  ],
+  "Mate 70": [
+    "https://detail.zol.com.cn/cell_phone/index2114263.shtml",
+    "https://detail.zol.com.cn/cell_phone/index1951375.shtml",
+    "https://detail.zol.com.cn/cell_phone/index2114264.shtml"
+  ],
+  "iPhone 16 Pro Max": [
+    "https://detail.zol.com.cn/cell_phone/index1950441.shtml"
+  ],
+  "iPad Air": [
+    "https://detail.zol.com.cn/tablepc/index2159098.shtml"
+  ],
+  "iPad": [
+    "https://detail.zol.com.cn/tablepc/index2122541.shtml"
+  ]
+}
