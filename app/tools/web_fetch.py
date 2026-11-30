@@ -1,10 +1,3 @@
-"""web_fetch —— 抓取网页并抽取正文。
-
-要点：
-  1) SSRF 防护：拒绝内网 / 回环 / 云元数据地址，避免工具被当成内网探针；
-  2) 编码兜底：很多国内站点 Content-Type 不带 charset，靠 apparent_encoding 修；
-  3) 正文抽取：先剥壳（script/style/nav/footer），再按「文本密度」挑主块。
-"""
 from __future__ import annotations
 
 import ipaddress
