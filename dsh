@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# dsh · 命令行入口
+#
+#   ./dsh                              进入交互式聊天
+#   ./dsh prompt "任务内容"             执行一次任务后退出
+#   ./dsh prompt "任务内容" > out.md    把答案写进文件
+#   ./dsh tools                        列出已注册工具
+#   ./dsh --config /path/config.json   指定配置文件
+#   ./dsh --help                       查看说明
+#
+# 优先用 conda 的 dsh 环境（Python 3.11），找不到再退回当前 python3。
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$HERE"
+
+PY=""
+for base in "${CONDA_BASE:-}" "$HOME/anaconda3" "$HOME/miniconda3" "$HOME/miniforge3"; do
+  [ -n "$base" ] || continue
+  if [ -x "$base/envs/dsh/bin/python" ]; then
+    PY="$base/envs/dsh/bin/python"
+    break
+  fi
+done
+
+if [ -z "$PY" ]; then
+  if [ -n "${CONDA_PREFIX:-}" ] && [ -x "$CONDA_PREFIX/bin/python" ]; then
+    PY="$CONDA_PREFIX/bin/python"
+  elif command -v python3 >/dev/null 2>&1; then
+    PY="$(command -v python3)"
+  else
+    echo "找不到可用的 Python，请先 conda activate dsh" >&2
+    exit 1
+  fi
+fi
+
+exec "$PY" -m app.cli "$@"

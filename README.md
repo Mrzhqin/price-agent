@@ -1,25 +1,10 @@
 # 电子产品价格对比
 
-> 一个跑在 2 核 2G 小机器上的**最小形态 agent**（DSH 形态）：给它一个商品名，它自己决定去搜什么、去抓哪个页面，把「平台 — 价格」摆到你面前。
+> 仓库：**https://github.com/Mrzhqin/price-agent**
 >
-> 三个工具手写实现，不依赖任何付费 API：`web_search` · `web_fetch` · `price_compare`
+> 一个**最小形态 agent**：给它一个商品名，它自己决定搜什么、抓哪个页面，把「平台 — 价格」摆到你面前。
 
 ![界面](docs/screenshot-result.png)
-
----
-
-## 为什么做这个
-
-爬虫课的期末项目，老师的要求是「包含 web-search、web-fetch 工具的最小形态 agent」。
-
-我把「最小形态」理解成四件事，缺一不可：
-
-1. **工具是真的能用的** —— 不是返回假数据的 mock，真的去请求网页、真的解析 HTML。
-2. **循环是真的在转的** —— 模型看到结果会决定下一步，而不是固定走三步脚本。
-3. **失败是被处理过的** —— 反爬、超时、改版、抓不到价，每一种都有明确降级路径，不崩。
-4. **能当着人演示** —— 断网、没 API Key、老师随口报一个新机型，都不能当场翻车。
-
-所以这个项目的重点不在于「爬得多」，而在于**把不可靠的网页，变成可靠的结论**。
 
 ---
 
@@ -30,8 +15,8 @@ flowchart LR
     U["浏览器 / curl"] -->|SSE 流式| API["FastAPI<br/>/api/chat/stream"]
     API --> LOOP["Agent Loop<br/>想 → 做 → 看结果 → 再想"]
 
-    LOOP -->|"tool_call"| T1["web_search<br/>Bing → 360 失败切换"]
-    LOOP -->|"tool_call"| T2["web_fetch<br/>剥壳 + 文本密度抽正文"]
+    LOOP -->|"tool_call"| T1["web_search<br/>DeepSeek API + Bing + 360 三路 RRF 融合"]
+    LOOP -->|"tool_call"| T2["web_fetch<br/>官方 Fetch API / 本地剥壳抽正文"]
     LOOP -->|"tool_call"| T3["price_compare<br/>种子表 → ZOL → 搜索兜底"]
 
     T1 --> NET[("公开网页")]
@@ -61,7 +46,7 @@ Agent 循环 step 2：模型拿到结果，生成结论 → 流式推给前端
 
 ## 快速开始
 
-### 方式一：本机直接跑（推荐，2C2G 够用）
+### 方式一：本机直接跑（推荐）
 
 ```bash
 # 1. 建环境（Python 3.10+ 即可）
@@ -89,12 +74,24 @@ bash scripts/deploy.sh --systemd
 
 ### 方式二：命令行聊天（推荐演示用）
 
-不需要浏览器，同一个 agent 循环直接跑在终端里：
+不需要浏览器，同一个 agent 循环直接跑在终端里。根目录有一个 `dsh` 入口脚本：
 
 ```bash
-python -m app.cli            # 按 .env 自动选规则版 / 模型版
-python -m app.cli --rule     # 强制规则版，不花 token，断网也能演示
-python -m app.cli --tools    # 只列出注册工具
+./dsh                                 # 进入交互式聊天，连续多轮对话
+./dsh prompt "iPad Air 各平台多少钱"     # 执行一次，输出答案后退出
+./dsh prompt "查一下小米15" > report.md  # 把最终答案重定向到文件
+./dsh tools                           # 列出已注册的工具
+./dsh --config /path/config.json      # 指定用户配置文件（默认 ~/.dsh/config.json）
+./dsh --rule                          # 强制规则版，不花 token、断网也能演示
+./dsh --help                          # 查看命令说明
+```
+
+如果不想用脚本，等价的 Python 写法：
+
+```bash
+python -m app.cli
+python -m app.cli --rule
+python -m app.cli --tools
 ```
 
 交互长这样：
@@ -108,6 +105,8 @@ python -m app.cli --tools    # 只列出注册工具
 ```
 
 支持 `/tools` `/mode` `/clear` `/help` `/quit`，多轮对话会带上最近 6 轮上下文。
+
+> 被重定向到文件时（`> report.md`），终端只输出最终答案，不带 `[思考]/[工具]` 这些过程行。
 
 ### 方式三：Docker
 
@@ -170,23 +169,25 @@ agent 先调 `web_search` 拿到结果列表（会显示用了哪个引擎、耗
 
 | 工具 | 做什么 | 关键设计 |
 | --- | --- | --- |
-| `web_search` | 关键词检索网页 | **Bing + 360 双引擎并行 + RRF 融合排序**；同域最多留 2 条防霸屏；5 分钟 TTL 缓存 |
-| `web_fetch` | 抓 URL 抽正文 | SSRF 防护（拒内网/回环/云元数据）；GBK 编码兜底；按「文本密度」挑主块 |
+| `web_search` | 关键词检索网页 | **三路并行 + RRF 融合**：DeepSeek 官方搜索 API（配了 key 时）+ Bing + 360；同域最多留 2 条防霸屏；5 分钟 TTL 缓存 |
+| `web_fetch` | 抓 URL 抽正文 | 配了 key 时先走 DeepSeek Fetch API（直接拿干净 Markdown），失败回落本地解析；SSRF 防护；GBK 兜底；按「文本密度」挑主块 |
 | `price_compare` | 商品名 → 价格矩阵 | 五级链路 S/A/A2/A3/A'/B，任一级成功即停；按型号+规格校验报价；只缓存成功结果 |
 
 工具 schema 只定义一次（`app/tools/registry.py`），**喂给模型和执行实际调用的是同一份**，避免两处漂移。
 
 ### 多搜索引擎是怎么融合的
 
-早期版本是「Bing 够了就不查 360」，那只是 failover，不算融合。现在的做法是**两个引擎并行发请求，结果按 Reciprocal Rank Fusion 合并**：
+早期版本是「Bing 够了就不查 360」，那只是 failover，不算融合。现在的做法是**几路并行发请求，结果按 Reciprocal Rank Fusion 合并**：
 
-1. 并行请求 `www.bing.com/search` 和 `m.so.com/s`（各自带对应的 UA，360 只对移动 UA 返回完整结果）
-2. 每个引擎的第 N 名得 `1/(60+N)` 分，同一个 URL 在两家都出现就把分数累加
-3. 按总分排序取前 K 条，命中的引擎记在 `engine` 字段里（`bing`、`so360` 或 `bing,so360`）
+1. 并行请求三路：DeepSeek 官方 Search API（`POST /v1/tools/search`）、`www.bing.com/search`、`m.so.com/s`
+2. 每个引擎的第 N 名得 `1/(60+N)` 分，同一个 URL 在多路都出现就把分数累加；官方 API 的结果额外乘 1.6 的权重
+3. 按总分排序取前 K 条，命中的引擎记在 `engine` 字段里（`deepseek`、`bing,so360` 这种）
 
-这样排在前面的，是「两个引擎都觉得靠前」的页面，比单引擎的第一名更可信。实测「FastAPI 依赖注入」：Bing 和 360 各出 5 条，其中 2 条在两家都命中，融合后正好占据了第 1、2 位。
+这样排在前面的，是「几路都觉得靠前」的页面，比单引擎的第一名更可信。实测「FastAPI 依赖注入」：三路各出 5～6 条，融合后第 1 名是 Bing + DeepSeek 双命中的页面，2、3 名是 Bing + 360 双命中的。
 
-失败的引擎不影响整体——某一家限流或超时，另一家的结果照样返回，`engines_used` 里如实反映这次到底用了谁。
+失败的引擎不影响整体——某一路限流、余额不足或超时，其余结果照样返回，`engines_used` 里如实反映这次到底用了谁。
+
+**官方 API 是可选的**：不配 `SEARCH_API_KEY` 就自动退回 Bing + 360 两路抓页，功能和之前完全一样，不需要任何付费账号。配了之后能搜到以前抓页抓不到的品类——比如「牛奶」，Bing/360 只给伊利官网和股票页，官方搜索能返回品牌榜单和评测文章。
 
 ---
 
@@ -226,6 +227,31 @@ LLM_API_KEY=sk-xxx
 LLM_MODEL=deepseek-chat
 ```
 
+也支持读 **`~/.dsh/config.json`**（和课上那套 harness 的用户配置位置一致）。
+三种来源的优先级是：
+
+```
+环境变量  >  ~/.dsh/config.json  >  项目 .env  >  代码默认值
+```
+
+里面的字段名做了宽松兼容，下面这种写法直接能用：
+
+```json
+{
+  "connection": {
+    "baseUrl": "https://api.deepseek.com/v1",
+    "apiKey": "sk-xxx",
+    "model": "deepseek-flash"
+  }
+}
+```
+
+想临时换一份配置，用 `--config` 指定文件即可：
+
+```bash
+./dsh --config ./my-config.json
+```
+
 ---
 
 ## 接入 Claude Code 风格的网关（Anthropic 协议）
@@ -234,7 +260,7 @@ LLM_MODEL=deepseek-chat
 没有 OpenAI 的 `/chat/completions`。项目内置了协议转换层，所以两种都能接，agent 循环不需要改。
 
 ```bash
-LLM_BASE_URL=http://8.148.145.113:3000
+LLM_BASE_URL=http://<网关地址>:3000
 LLM_API_KEY=sk-xxxxx
 LLM_MODEL=deepseek-v4.1-flash
 LLM_PROTOCOL=anthropic
@@ -287,7 +313,7 @@ price-agent/
 │   │   └── llm.py           # OpenAI 兼容客户端，只依赖 httpx
 │   ├── tools/
 │   │   ├── registry.py      # 工具注册表：schema 与执行同源
-│   │   ├── web_search.py    # 多引擎检索 + failover + 缓存
+│   │   ├── web_search.py    # 三路检索 + RRF 融合 + 缓存
 │   │   ├── web_fetch.py     # 抓取 + 正文抽取 + SSRF 防护
 │   │   └── price_parse.py   # 价格抽取四级兜底
 │   └── routers/chat.py      # SSE / 非流式 / 直连接口
@@ -297,6 +323,30 @@ price-agent/
 ├── demo.ipynb               # 逐工具演示，方便对着学
 └── scripts/                 # 启动 / 冒烟测试
 ```
+
+---
+
+## 五分钟验收
+
+拿到仓库后，按这四步就能判断它是真跑得起来，还是只有一具空壳：
+
+```bash
+git clone https://github.com/Mrzhqin/price-agent && cd price-agent
+python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
+python3 -m pytest -q          # 预期 23 passed
+python3 -m app.cli --rule     # 输入「iPad Air 各平台多少钱」，约 1 秒出三家报价
+```
+
+**不配 `.env` 也能跑**，会自动降级到规则版（关键词路由，不调模型、不花 token）。
+
+想看多引擎融合的实际效果：
+
+```bash
+python3 -c "import asyncio; from app.tools.web_search import web_search; r=asyncio.run(web_search('FastAPI 依赖注入')); print(r['engines_used'], r['fusion'], r['count'])"
+# 预期：['bing', 'so360'] rrf 10
+```
+
+两个引擎都出现在列表里、融合方式是 `rrf`，才说明是并行融合而不是单引擎兜底。
 
 ---
 

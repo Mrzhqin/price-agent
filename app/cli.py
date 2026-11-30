@@ -3,10 +3,14 @@
 老师的检查要求里写的是「命令行聊天形式」，网页界面只是附加展示。
 这里给出一个纯终端 REPL：同一个 agent 循环，只在输出层换成文本。
 
-用法：
-    python -m app.cli           # 按 .env 配置自动决定规则版 / 模型版
-    python -m app.cli --rule    # 强制规则版，不花 token、断网也能演示
-    python -m app.cli --tools   # 只列出注册在案的工具就退出
+用法（根目录的 ./dsh 与 python -m app.cli 等价）：
+    ./dsh                               # 进入交互式聊天，连续多轮对话
+    ./dsh prompt "任务内容"              # 执行一次任务，输出答案后退出
+    ./dsh prompt "任务内容" > out.md     # 把最终答案写进文件
+    ./dsh tools                         # 列出已注册的工具
+    ./dsh --config /path/config.json    # 指定配置文件（默认 ~/.dsh/config.json）
+    ./dsh --rule                        # 强制规则版，不花 token、断网也能演示
+    ./dsh --help                        # 查看命令说明
 
 交互命令：
     /tools   看工具清单
@@ -23,10 +27,23 @@ import sys
 import time
 
 from .agent.core import run_agent
-from .config import settings
+from .config import apply_user_config, settings
 from .tools.registry import schemas
 
 _TTY = sys.stdout.isatty()
+
+# argparse 的 help 里用的用法说明，尽量对齐老师演示里 dsh 的分区写法
+USAGE_TEXT = """用法说明：
+  dsh                              进入交互式聊天，连续多轮对话
+  dsh prompt "任务内容"             执行一次任务，输出答案后退出
+  dsh prompt "任务内容" > out.md    把答案重定向到文件
+  dsh tools                        列出已注册的工具
+  dsh --config /path/config.json   指定用户配置文件（默认 ~/.dsh/config.json）
+  dsh --rule                       强制规则版（不调用模型）
+  dsh --help                       查看本说明
+
+交互命令：
+  /tools 工具清单   /mode 当前模式   /clear 清空上下文   /quit 退出"""
 
 
 def _c(text: str, code: str) -> str:
@@ -62,6 +79,8 @@ def _print_mode(force_rule: bool) -> None:
         print(dim(f"  当前：模型版（{settings.llm_model} @ {settings.llm_base_url}）"))
     else:
         print(dim("  当前：规则版（未配置 LLM_API_KEY，自动降级）"))
+    if settings.config_file:
+        print(dim(f"  配置：{settings.config_file}"))
 
 
 def _render(ev: dict) -> None:
@@ -156,15 +175,79 @@ async def repl(force_rule: bool) -> None:
                 history[:] = history[-max_turns * 2:]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="命令行聊天版电子产品比价 agent")
+async def once(task: str, force_rule: bool) -> str:
+    """单次执行：跑一轮 agent，打印答案后退出（对应 dsh prompt "任务"）。
+
+    终端里带颜色逐条渲染；被重定向到文件时只输出最终答案，方便 > report.md。
+    """
+    answer = ""
+    async for ev in run_agent(task, [], force_mock=force_rule):
+        if _TTY:
+            _render(ev)
+        if ev.get("type") == "final":
+            answer = ev.get("text", "")
+    if not _TTY:
+        print(answer)
+    elif not answer:
+        print(red("[错误] 没有得到回答"))
+    return answer
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dsh",
+        usage="dsh [命令] [选项]",
+        description="电子产品比价 agent · 命令行版（web_search / web_fetch / price_compare）",
+        epilog=USAGE_TEXT,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
+    )
+    # 让 help 的分区标题也是中文，和老师演示里的写法一致
+    parser._positionals.title = "命令"
+    parser._optionals.title = "选项"
+
+    parser.add_argument(
+        "command", nargs="?", metavar="命令",
+        help="留空=交互式聊天；prompt=单次执行；tools=列出工具",
+    )
+    parser.add_argument(
+        "task", nargs="?", metavar="任务",
+        help="单次执行时的任务内容，配合 prompt 使用",
+    )
+    parser.add_argument("-h", "--help", action="help", help="查看本说明")
     parser.add_argument("--rule", action="store_true", help="强制规则版，不调用模型")
     parser.add_argument("--tools", action="store_true", help="列出工具后退出")
+    parser.add_argument("--config", metavar="PATH", help="指定配置文件（默认 ~/.dsh/config.json）")
+    return parser
+
+
+def main() -> None:
+    parser = _build_parser()
     args = parser.parse_args()
 
-    if args.tools:
+    # --config 要在任何 agent 调用之前生效
+    if args.config:
+        loaded = apply_user_config(args.config)
+        if loaded == 0:
+            print(red(f"[错误] 读不到配置文件：{args.config}"), file=sys.stderr)
+            sys.exit(1)
+
+    if args.tools or args.command == "tools":
         _print_tools()
         return
+
+    if args.command == "prompt":
+        if not args.task:
+            print(red('[错误] 用法：dsh prompt "任务内容"'), file=sys.stderr)
+            sys.exit(2)
+        try:
+            asyncio.run(once(args.task, args.rule))
+        except KeyboardInterrupt:
+            print(dim("\n（已中断）"), file=sys.stderr)
+        return
+
+    if args.command is not None:
+        parser.error(f"未知命令：{args.command}（可用命令：prompt、tools）")
 
     try:
         asyncio.run(repl(args.rule))
