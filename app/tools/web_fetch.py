@@ -1,6 +1,8 @@
 """web_fetch —— 抓取网页并抽取正文。
 
 要点：
+  0) 可选走官方 Fetch API：配了 key 时先请 DeepSeek 直接返回 Markdown 正文，
+     拿不到（无 key / 安全策略拒绝 / 页面不可提取）再回落本地解析；
   1) SSRF 防护：拒绝内网 / 回环 / 云元数据地址，避免工具被当成内网探针；
   2) 编码兜底：很多国内站点 Content-Type 不带 charset，靠 apparent_encoding 修；
   3) 正文抽取：先剥壳（script/style/nav/footer），再按「文本密度」挑主块。
@@ -92,11 +94,63 @@ def extract_main_text(html: str) -> tuple[str, str]:
     return title, text.strip()
 
 
+async def _fetch_via_api(url: str) -> tuple[str, str] | None:
+    """DeepSeek 官方 Fetch API：直接返回干净 Markdown，省掉本地解析。
+
+    没配 key、被安全策略拒（403）、页面拿不到正文（404）、限流（429），
+    一律返回 None，交给下面的本地抓取兜底。
+    """
+    if not settings.search_api_key:
+        return None
+
+    endpoint = settings.search_api_base.rstrip("/") + "/tools/fetch"
+    headers = {
+        "Authorization": f"Bearer {settings.search_api_key}",
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=settings.http_timeout) as client:
+            resp = await client.post(endpoint, json={"url": url}, headers=headers)
+    except httpx.HTTPError:
+        return None
+
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+
+    content = (data.get("content") or "").strip()
+    if not content:
+        return None
+    return (data.get("title") or "").strip(), content
+
+
 async def web_fetch(url: str, max_chars: int | None = None) -> dict:
     """抓取单个 URL，返回标题、正文、状态码与抓取耗时。"""
     _check_url(url)
     max_chars = max_chars or settings.max_fetch_chars
     started = time.perf_counter()
+
+    # auto：有 key 先走官方 API（返回 Markdown，比本地解析更干净），失败再回落
+    if settings.fetch_backend in ("auto", "deepseek"):
+        got = await _fetch_via_api(url)
+        if got is not None:
+            title, text = got
+            truncated = len(text) > max_chars
+            return {
+                "url": url,
+                "status": 200,
+                "title": title,
+                "chars": len(text),
+                "truncated": truncated,
+                "text": text[:max_chars],
+                "via": "deepseek",
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            }
+        if settings.fetch_backend == "deepseek":
+            raise FetchError("DeepSeek Fetch 没能返回正文（URL 不可用或被安全策略拒绝）")
 
     headers = {
         "User-Agent": settings.user_agent,
@@ -131,5 +185,6 @@ async def web_fetch(url: str, max_chars: int | None = None) -> dict:
         "chars": len(text),
         "truncated": truncated,
         "text": text[:max_chars],
+        "via": "local",
         "elapsed_ms": int((time.perf_counter() - started) * 1000),
     }

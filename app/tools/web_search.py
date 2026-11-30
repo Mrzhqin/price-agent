@@ -1,13 +1,14 @@
-"""web_search —— 多引擎适配 + 自动 failover + 内存缓存，不需要任何 API Key。
+"""web_search —— 多后端检索 + RRF 融合 + 内存缓存。
 
-为什么自己解析搜索页而不是调官方 API：
-  1) 课上没有商用 Key，学生项目跑不起来；
-  2) 自己解析正好练到「请求构造 + 反爬对抗 + 结构解析 + 多源容错」四件事。
+三路后端：
 
-三个引擎的实测特性（在同一台 2C2G 机器上）：
-  bing  : 最稳定，10 条/页；缺点是中文长查询偶尔会被错误分词（很长的中文串要拆短）
-  so360 : 中文商品类查询命中率高，但请求频率高会返回「访问异常页面」，所以必须限流
-  sogou : 返回 JS 空壳，需要渲染，默认关闭
+  deepseek : DeepSeek 官方 Search API（配了 key 才启用）。自研搜索引擎，覆盖全网，
+             不受反爬影响，返回结构化摘要；任何品类都能搜到，质量最高。
+  bing     : 抓搜索页解析。最稳定，10 条/页；中文长查询偶尔被错误分词。
+  so360    : 抓移动版搜索页解析。中文商品类命中率高，但频率高会返回反爬页。
+
+默认 auto：三路并行（没有 key 时自动变两路），结果用 RRF 融合——同一页面被
+多路命中时得分累加，天然把「大家都排前面」的结果顶上来。
 
 对外只暴露 web_search(query, top_k, engine)，返回统一结构，上层 agent 不用关心引擎差异。
 """
@@ -225,7 +226,64 @@ def _url_key(url: str) -> str:
     return (p.netloc + p.path).lower()
 
 
-def _fuse(pairs: list[tuple[str, list[SearchHit]]], top_k: int, k: int = 60) -> list[SearchHit]:
+# 官方 API 的结果经过自研引擎排序，比抓页解析更可信，融合时给一点权重
+_ENGINE_WEIGHT = {"deepseek": 1.6, "bing": 1.0, "so360": 1.0}
+
+
+async def _search_deepseek(query: str, top_k: int) -> list[SearchHit]:
+    """DeepSeek 官方 Search API。
+
+    没配 key、余额不足、被限流、返回结构和预期不符，一律静默返回空，
+    交给别的引擎兜底——它只是「质量更高的一路」，不能变成单点故障。
+    """
+    if not settings.search_api_key:
+        return []
+
+    endpoint = settings.search_api_base.rstrip("/") + "/tools/search"
+    headers = {
+        "Authorization": f"Bearer {settings.search_api_key}",
+        "Content-Type": "application/json",
+    }
+    body = {"query": query, "count": max(1, min(top_k, 50)), "need_content": False}
+
+    async with _SEM:
+        try:
+            async with httpx.AsyncClient(timeout=settings.http_timeout) as client:
+                resp = await client.post(endpoint, json=body, headers=headers)
+        except httpx.HTTPError:
+            return []
+
+    # 401 没 key、402 没余额、429 限流、5xx 下游超时：都不该打断主流程
+    if resp.status_code != 200:
+        return []
+    try:
+        data = resp.json()
+    except ValueError:
+        return []
+
+    hits: list[SearchHit] = []
+    for item in (data.get("results") or [])[:top_k]:
+        url = (item.get("url") or "").strip()
+        if not url:
+            continue
+        hits.append(
+            SearchHit(
+                title=(item.get("title") or "").strip(),
+                url=url,
+                snippet=(item.get("summary") or item.get("snippet") or "").strip(),
+                domain=urllib.parse.urlparse(url).netloc,
+                engine="deepseek",
+            )
+        )
+    return hits
+
+
+def _fuse(
+    pairs: list[tuple[str, list[SearchHit]]],
+    top_k: int,
+    k: int = 60,
+    weights: dict[str, float] | None = None,
+) -> list[SearchHit]:
     """多个引擎的结果融合（Reciprocal Rank Fusion）。
 
     思路很简单：同一篇网页如果在两个引擎里都排前面，它就该比只在
@@ -233,15 +291,17 @@ def _fuse(pairs: list[tuple[str, list[SearchHit]]], top_k: int, k: int = 60) -> 
     同 URL 的分数累加，最后按总分排序。k 取 60 是 RRF 里的常用经验值，
     作用是压住「第一名的权重过大」。
     """
+    w_map = weights or _ENGINE_WEIGHT
     score: dict[str, float] = {}
     store: dict[str, SearchHit] = {}
 
     for eng, hits in pairs:
+        w = w_map.get(eng, 1.0)
         for rank, h in enumerate(hits, start=1):
             key = _url_key(h.url)
             if not key:
                 continue
-            score[key] = score.get(key, 0.0) + 1.0 / (k + rank)
+            score[key] = score.get(key, 0.0) + w / (k + rank)
             if key not in store:
                 h.engine = eng
                 store[key] = h
@@ -260,7 +320,7 @@ def _fuse(pairs: list[tuple[str, list[SearchHit]]], top_k: int, k: int = 60) -> 
 async def web_search(query: str, top_k: int | None = None, engine: str = "auto") -> dict:
     """检索网页，返回结构化结果列表。
 
-    engine: auto（默认，多引擎并行 + RRF 融合）/ bing / so360
+    engine: auto（默认，多后端并行 + RRF 融合）/ bing / so360 / deepseek
     """
     query = (query or "").strip()
     if not query:
@@ -278,7 +338,10 @@ async def web_search(query: str, top_k: int | None = None, engine: str = "auto")
     async def fetch_one(eng: str) -> tuple[str, list[SearchHit]]:
         # 偶发的 0 条大多是被瞬时限流，等一下再试一次比直接放弃划算
         for attempt in range(2):
-            _, got = await _fetch_engine(eng, query)
+            if eng == "deepseek":
+                got = await _search_deepseek(query, settings.search_top_k)
+            else:
+                _, got = await _fetch_engine(eng, query)
             if got:
                 return eng, got
             if attempt == 0:
@@ -286,12 +349,15 @@ async def web_search(query: str, top_k: int | None = None, engine: str = "auto")
         return eng, []
 
     if engine == "auto":
-        # 真融合：两个引擎并行发请求，再合并排序。
+        # 真融合：几路并行发请求，再合并排序。
         # 早期的写法是「bing 够了就不查 360」，那只是兜底，不是融合——
-        # 同一个页面在两家都靠前，说明它更可能是你要的，这个信息只有并行才拿得到。
-        pairs = await asyncio.gather(fetch_one("bing"), fetch_one("so360"))
-    elif engine == "so360":
-        pairs = [await fetch_one("so360")]
+        # 同一个页面在几家里都靠前，说明它更可能是你要的，这个信息只有并行才拿得到。
+        branches = [fetch_one("bing"), fetch_one("so360")]
+        if settings.search_api_key:
+            branches.append(fetch_one("deepseek"))
+        pairs = await asyncio.gather(*branches)
+    elif engine in ("so360", "deepseek"):
+        pairs = [await fetch_one(engine)]
     else:
         pairs = [await fetch_one(engine)]
 
