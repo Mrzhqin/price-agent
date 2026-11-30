@@ -59,8 +59,8 @@ def bold(t): return _c(t, "1")
 
 
 BANNER = r"""
-  电子产品价格对比 · 命令行版
-  web_search  ·  web_fetch  ·  price_compare
+  DSH · 搜索问答助手  ·  命令行版
+  价格比价  ·  资讯检索  ·  网页阅读
 """
 
 

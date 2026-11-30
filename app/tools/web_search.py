@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import html
 import random
 import time
 import urllib.parse
@@ -363,6 +364,10 @@ async def web_search(query: str, top_k: int | None = None, engine: str = "auto")
 
     used = [eng for eng, hits in pairs if hits]
     merged = _fuse(pairs, top_k)
+    # 引擎摘要里常带 HTML 实体（&#x4E2D;、&amp;、&nbsp;），不还原会原样出现在回答里
+    for h in merged:
+        h.title = html.unescape(h.title)
+        h.snippet = html.unescape(h.snippet)
 
     payload = {
         "query": query,

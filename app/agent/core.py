@@ -20,14 +20,18 @@ from ..config import settings
 from ..tools.registry import dispatch, schemas
 from .llm import LLMClient, LLMError, parse_arguments
 
-SYSTEM_PROMPT = """你是「比价助手 DSH」，一个只做一件事的搜索型 agent：帮用户查清某个商品在各平台的真实价格。
+SYSTEM_PROMPT = """你是「DSH 搜索助手」，一个能用工具查证的搜索型 agent。什么都能问，但只答查得到的。
 
-工作方式：
-1. 拿到商品名后，优先调用 price_compare，它内部会搜索并抓取电商聚合页，返回「平台-价格」矩阵。
-2. 如果 price_compare 没抽到报价，再用 web_search 找候选页面，然后 web_fetch 读页面正文，自己从正文里找价格。
-3. 中文搜索关键词越短越准，长句会被搜索引擎错误分词。
-4. 回答必须只基于工具返回的数据。不要编造价格。数据缺失就直说没抓到。
-5. 最终回答用中文，简洁：先给结论（哪个平台最便宜、省多少），再列各家价格。"""
+你手里有三个工具，回答前先想清楚用哪个：
+1. price_compare —— 查商品在各平台的真实报价，返回「平台-价格」矩阵。用户问价格、比价、哪家便宜时优先用它。
+2. web_search —— 通用检索。问资讯、人物、参数、教程、事件时用它。中文关键词越短越准，长句会被搜索引擎错误分词。
+3. web_fetch —— 读网页正文。只有搜索结果摘要、信息不够时，把原文读进来再回答。
+
+回答纪律：
+4. 只基于工具返回的内容作答。价格、日期、型号、数字一律不许编，抓不到就说抓不到。
+5. 如果 price_compare 返回 0 条、只能靠 web_search 摘要回答，必须在开头写明「以下来自搜索摘要，未经页面逐一核验」，价格只给约数（如「约 60 元」），不给精确到分的数字。
+6. 需要登录、实时账户数据、或根本查不到的事，直接说做不了，不要猜。
+7. 中文回答，先说结论再给依据。比价类：先给哪个平台最便宜、差多少，再列各家价格；其他类：先给答案，再列来源。"""
 
 
 # ---------- 规则版规划器（无 Key 时的兜底） ----------
@@ -37,7 +41,16 @@ _URL_RE = re.compile(r"https?://[^\s，。；、）)\"'<>]+")
 _SEARCH_VERB_RE = re.compile(r"搜索|搜一下|搜搜|检索|找一下|查资料|搜下|搜")
 # 只要问题里带着「比价/谁便宜」这类词，就算顺便说了「搜」，也应该走比价链路
 _COMPARE_RE = re.compile(r"比价|哪家|哪个平台|最便宜|划算|对比|价差|多少钱")
-_FILLER = r"帮我|请|麻烦|查一下|查查|查询|看看|搜索|比较一下|比价|对比|价格|报价|多少钱|售价|哪个|平台|最便宜|便宜|最低|划算|各个|各种|各|多少|钱|在|和|与|的|吗|呢|啊|都|一下"
+_FILLER = r"是什么|什么是|怎么样|如何|介绍|帮我|请|麻烦|查一下|查查|查询|看看|搜索|比较一下|比价|对比|价格|报价|多少钱|售价|哪个|平台|最便宜|便宜|最低|划算|各个|各种|各|多少|钱|在|和|与|的|吗|呢|啊|都|一下"
+# 规则版用它区分「像商品」和「不像商品」的词：有型号数字、常见品牌或品类词，
+# 才值得走 price_compare。否则（例如「周杰伦新歌」「pi-tui 是什么」）硬塞进比价只会拿到 0 条。
+# 注意别用宽泛的 [A-Za-z]{2,} 匹配——「pi-tui」里的 pi 会被误认成型号。
+_PRODUCT_HINT_RE = re.compile(
+    r"\d|iPhone|iPad|MacBook|AirPods|Watch|Mate|Pura|nova|Redmi|ThinkPad|"
+    r"小米|华为|苹果|荣耀|红米|一加|OPPO|vivo|三星|索尼|联想|戴尔|华硕|惠普|"
+    r"平板|手机|笔记本|耳机|手表|相机|显示器|显卡|鼠标|键盘",
+    re.I,
+)
 
 
 def extract_product(question: str) -> str:
@@ -112,9 +125,14 @@ async def _run_mock(question: str, history: list[dict] | None = None) -> AsyncIt
         }
         return
 
-    # 意图 1：明确说「搜索/检索」，且不是在问比价 → 走 web_search（+ 抓第一条正文）
-    if _SEARCH_VERB_RE.search(question) and not _COMPARE_RE.search(question):
-        keyword = extract_product(question)
+    product = extract_product(question)
+
+    # 意图 1：明确说「搜索/检索」，或提取出的词根本不像商品（没型号、没品牌、没品类词），
+    # 且都不是在问比价 → 走 web_search（+ 抓第一条正文）。
+    if not _COMPARE_RE.search(question) and (
+        _SEARCH_VERB_RE.search(question) or not _PRODUCT_HINT_RE.search(product)
+    ):
+        keyword = product
         yield {"type": "thought", "text": f"识别为搜索任务，关键词：{keyword or '（未识别）'}"}
         if not keyword:
             yield {"type": "final", "text": "请告诉我要搜什么。"}
@@ -148,7 +166,6 @@ async def _run_mock(question: str, history: list[dict] | None = None) -> AsyncIt
         yield {"type": "final", "text": "\n".join(lines)}
         return
 
-    product = extract_product(question)
     yield {"type": "thought", "text": f"识别为比价任务，目标商品：{product or '（未识别）'}"}
 
     if not product:
