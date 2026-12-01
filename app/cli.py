@@ -25,6 +25,7 @@ import argparse
 import asyncio
 import sys
 import time
+import unicodedata
 
 from .agent.core import run_agent
 from .config import apply_user_config, settings
@@ -50,61 +51,195 @@ def _c(text: str, code: str) -> str:
     return f"\033[{code}m{text}\033[0m" if _TTY else text
 
 
-def dim(t):  return _c(t, "2")
-def cyan(t): return _c(t, "36")
-def green(t): return _c(t, "32")
-def yellow(t): return _c(t, "33")
-def red(t):  return _c(t, "31")
-def bold(t): return _c(t, "1")
+def _cu(text: str, n: int) -> str:
+    """256 色前景。比基础 8 色柔和，暗色终端上不刺眼；不支持时也只是一串颜色码，不影响阅读。"""
+    return f"\033[38;5;{n}m{text}\033[0m" if _TTY else text
 
 
-BANNER = r"""
-  DSH · 搜索问答助手  ·  命令行版
-  价格比价  ·  资讯检索  ·  网页阅读
-"""
+def dim(t):    return _c(t, "2")
+def bold(t):   return _c(t, "1")
+def cyan(t):   return _cu(t, 81)    # 天蓝
+def green(t):  return _cu(t, 114)   # 薄荷绿
+def yellow(t): return _cu(t, 215)   # 琥珀
+def red(t):    return _cu(t, 203)   # 珊瑚红
+def accent(t): return _cu(t, 105)   # 淡紫，品牌色
+def white(t):  return _cu(t, 253)
+
+
+def _w(s: str) -> int:
+    """终端显示宽度：全角字符占两列，不按这个算框线一定会错位。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+
+
+def _pad(s: str, width: int) -> str:
+    return s + " " * max(0, width - _w(s))
+
+
+_BRUSH = {
+    "accent": accent, "dim": dim, "bold": bold, "green": green,
+    "amber": yellow, "sky": cyan, "white": white, "red": red,
+}
+
+
+def _paint(text: str, brush: str) -> str:
+    return _BRUSH.get(brush, lambda t: t)(text)
+
+
+_FRAME_W = 56
+
+
+def _frame(rows: list[list[tuple[str, str]]]) -> str:
+    """把若干行包进圆角框；每行按显示列补齐，中文也不会顶破右边界。"""
+    bar = "─" * (_FRAME_W + 2)
+    out = [accent(f"╭{bar}╮")]
+    for parts in rows:
+        plain = "".join(t for t, _b in parts)
+        body = "".join(_paint(t, b) for t, b in parts)
+        out.append(accent("│") + " " + body + " " * (_FRAME_W + 1 - _w(plain)) + accent("│"))
+    out.append(accent(f"╰{bar}╯"))
+    return "\n".join(out)
+
+
+def _lead(ch: str, width: int = 3) -> str:
+    """图标补齐到固定列宽。⚡ 是宽字符、✦ 是窄字符，不补正文会错位。"""
+    return ch + " " * max(1, width - _w(ch))
+
+
+def _entry(icon: str, name: str, desc: str) -> list[tuple[str, str]]:
+    return [
+        (_lead(icon) + "  ", "accent"),
+        (_pad(name, 16), "sky"),
+        ("  " + desc, "dim"),
+    ]
+
+
+_CREEPER_W = 16
+
+
+def _creeper() -> list[str]:
+    """像素苦力怕：绿色方块头 + 两只方眼 + 倒 T 形嘴。
+
+    黑色部分用「黑底空格」画而不是留空，这样即使终端是白底，
+    也不会把脸变成白色的洞。
+    """
+    def G(n: int) -> str:
+        return _cu("█" * (2 * n), 70)
+
+    def K(n: int) -> str:
+        body = " " * (2 * n)
+        return f"\033[48;5;16m{body}\033[0m" if _TTY else body
+
+    rows = [
+        G(8),
+        G(8),
+        G(1) + K(2) + G(2) + K(2) + G(1),
+        G(1) + K(2) + G(2) + K(2) + G(1),
+        G(3) + K(2) + G(3),
+        G(3) + K(2) + G(3),
+        G(3) + K(2) + G(3),
+        G(8),
+    ]
+    pad = " " * ((_FRAME_W + 2 - _CREEPER_W) // 2)
+    return [pad + r for r in rows]
+
+
+def _banner() -> str:
+    return _frame([
+        [],
+        [(_lead("✦") + "  ", "accent"), ("DSH", "bold"), ("  ·  ", "dim"), ("搜索问答助手", "white")],
+        [("   先查证，再作答", "dim")],
+        [],
+        _entry("⚡", "price_compare", "各平台真实报价"),
+        _entry("◈", "web_search", "多路检索 + RRF 融合"),
+        _entry("▤", "web_fetch", "读网页正文"),
+        [],
+    ])
 
 
 def _print_tools() -> None:
-    print(bold("\n已注册工具："))
+    items = []
     for s in schemas():
         fn = s["function"]
-        desc = fn.get("description", "").split("\n")[0]
-        print(f"  {cyan(fn['name']):<16} {desc}")
+        desc = fn.get("description", "").split("\n")[0].split("。")[0]
+        if _w(desc) > 46:
+            desc = desc[:22] + "…"
+        items.append((fn["name"], desc))
+    print()
+    print(f"  {bold('工具清单')}  {dim(f'{len(items)} 个')}")
+    for i, (name, desc) in enumerate(items):
+        branch = "└─" if i == len(items) - 1 else "├─"
+        print(f"  {dim(branch)} {cyan(_pad(name, 15))} {dim(desc)}")
+    print()
 
 
 def _print_mode(force_rule: bool) -> None:
     if force_rule:
-        print(dim("  当前：规则版（不调用模型，按关键词走固定链路）"))
+        state, note = "规则版", "不调用模型，按关键词走固定链路"
     elif settings.llm_api_key:
-        print(dim(f"  当前：模型版（{settings.llm_model} @ {settings.llm_base_url}）"))
+        state, note = "模型版", f"{settings.llm_model} @ {settings.llm_base_url}"
     else:
-        print(dim("  当前：规则版（未配置 LLM_API_KEY，自动降级）"))
+        state, note = "规则版", "未配置 LLM_API_KEY，自动降级"
+    print(f"  {dim('模式')}  {green('●')} {bold(state)}  {dim(note)}")
     if settings.config_file:
-        print(dim(f"  配置：{settings.config_file}"))
+        print(f"  {dim('配置')}  {dim(str(settings.config_file))}")
+
+
+_ICON = {
+    "thought": ("◐", "amber"),
+    "call":    ("⚡", "sky"),
+    "ok":      ("✓", "green"),
+    "empty":   ("○", "amber"),
+    "fail":    ("✗", "red"),
+    "error":   ("✗", "red"),
+}
+
+
+def _clip(s: str, width: int = 76) -> str:
+    """按显示宽度截断，避免一条工具预览把整行撑爆。"""
+    acc, out = 0, []
+    for ch in s:
+        w = _w(ch)
+        if acc + w > width:
+            return "".join(out) + "…"
+        out.append(ch)
+        acc += w
+    return s
+
+
+def _row(key: str, label: str, text: str) -> None:
+    icon, brush = _ICON[key]
+    print(f"  {_paint(icon, brush)} {_paint(_pad(label, 4), 'dim')} {text}")
 
 
 def _render(ev: dict) -> None:
-    """把一个事件渲染成一行终端输出。"""
+    """把一个事件渲染成终端上的一行。"""
     kind = ev.get("type")
     if kind == "start":
         return
     if kind == "thought":
-        print(f"{yellow('[思考]')} {ev.get('text', '')}")
+        _row("thought", "思考", white(_clip(ev.get("text", ""))))
     elif kind == "tool_call":
         args = ev.get("args") or {}
         arg_text = ", ".join(f"{k}={v!r}" for k, v in args.items())
-        print(f"{cyan('[工具]')} {bold(ev.get('name', ''))}({arg_text})")
+        _row("call", "调用", f"{bold(ev.get('name', ''))}  {dim(_clip(arg_text))}")
     elif kind == "tool_result":
+        name = ev.get("name") or ""
+        preview = dim(_clip(ev.get("preview", "")))
         if not ev.get("ok"):
-            print(f"{red('[失败]')} {ev.get('name')} · {ev.get('preview', '')}")
+            _row("fail", "失败", f"{red(name)}  {preview}")
         elif ev.get("empty"):
-            print(f"{yellow('[无报价]')} {ev.get('name')} · {ev.get('preview', '')}")
+            _row("empty", "空结果", f"{name}  {preview}")
         else:
-            print(f"{green('[结果]')} {ev.get('name')} · {ev.get('preview', '')}")
+            _row("ok", "结果", f"{green(name)}  {preview}")
     elif kind == "final":
-        print(f"\n{bold(green('[回答]'))}\n{ev.get('text', '')}\n")
+        print()
+        print(dim("  " + "─" * 46))
+        print(f"  {accent('✦')} {bold('回答')}")
+        print()
+        print(ev.get("text", ""))
+        print()
     elif kind == "error":
-        print(f"{red('[错误]')} {ev.get('text', '')}")
+        _row("error", "错误", red(_clip(ev.get("text", ""))))
 
 
 async def _ask(prompt: str) -> str:
@@ -114,17 +249,26 @@ async def _ask(prompt: str) -> str:
 
 
 async def repl(force_rule: bool) -> None:
-    print(cyan(BANNER))
+    # 清掉敲 ./dsh 之前那几行命令，让横幅从干净的一屏开始
+    if _TTY:
+        print("\033[H\033[2J", end="", flush=True)
+    print()
+    for line in _creeper():
+        print(line)
+    print()
+    print(_banner())
+    print()
     _print_mode(force_rule)
-    print(dim("  输入商品名开聊，/help 看命令。\n"))
+    print(f"  {dim('直接输入问题，')} {dim('/help')} {dim('看命令')}")
+    print()
 
     history: list[dict] = []
 
     while True:
         try:
-            line = (await _ask(bold("你 > "))).strip()
+            line = (await _ask(f"  {accent('❯')} ")).strip()
         except (EOFError, KeyboardInterrupt):
-            print(dim("\n再见。"))
+            print(dim("\n  再见。"))
             return
 
         if not line:
@@ -132,11 +276,15 @@ async def repl(force_rule: bool) -> None:
 
         low = line.lower()
         if low in ("/quit", "/exit", "quit", "exit"):
-            print(dim("再见。"))
+            print(dim("  再见。"))
             return
         if low == "/help":
-            print(dim("  直接输入问题即可，例如：iPad Air 各平台多少钱"))
-            print(dim("  /tools 工具清单   /mode 当前模式   /clear 清空上下文   /quit 退出"))
+            print()
+            print(f"  {bold('怎么用')}")
+            print(f"  {dim('直接输入问题即可，例如')}  {white('iPhone 16 多少钱')}   {white('周杰伦新歌')}")
+            print(f"  {dim('命令')}  {cyan('/tools')} {dim('工具')}   {cyan('/mode')} {dim('模式')}   "
+                  f"{cyan('/clear')} {dim('清空上下文')}   {cyan('/quit')} {dim('退出')}")
+            print()
             continue
         if low == "/tools":
             _print_tools()
@@ -146,13 +294,20 @@ async def repl(force_rule: bool) -> None:
             continue
         if low == "/clear":
             history.clear()
+            if _TTY:
+                print("\033[H\033[2J", end="", flush=True)
+                print(_banner())
+                print()
             print(dim("  上下文已清空。"))
             continue
 
         started = time.perf_counter()
         answer = ""
+        tools = 0
         try:
             async for ev in run_agent(line, history, force_mock=force_rule):
+                if ev.get("type") == "tool_call":
+                    tools += 1
                 _render(ev)
                 if ev.get("type") == "final":
                     answer = ev.get("text", "")
@@ -160,11 +315,14 @@ async def repl(force_rule: bool) -> None:
             print(dim("\n  （已中断）"))
             continue
         except Exception as exc:  # noqa: BLE001
-            print(red(f"[错误] {type(exc).__name__}: {exc}"))
+            print(f"  {red('✗')} {red(type(exc).__name__)}: {exc}")
             continue
 
         elapsed = time.perf_counter() - started
-        print(dim(f"  · {elapsed:.1f}s"))
+        ticks = f"{elapsed:.1f}s"
+        if tools:
+            ticks += f" · {tools} 次工具调用"
+        print(f"  {dim('· ' + ticks)}")
 
         # 只把问答正文入栈，工具调用由 agent 内部维护，避免上下文膨胀
         if answer:
@@ -197,7 +355,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dsh",
         usage="dsh [命令] [选项]",
-        description="电子产品比价 agent · 命令行版（web_search / web_fetch / price_compare）",
+        description="搜索问答 agent · 命令行版（price_compare / web_search / web_fetch）",
         epilog=USAGE_TEXT,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         add_help=False,

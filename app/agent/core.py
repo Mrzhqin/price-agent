@@ -20,7 +20,7 @@ from ..config import settings
 from ..tools.registry import dispatch, schemas
 from .llm import LLMClient, LLMError, parse_arguments
 
-SYSTEM_PROMPT = """你是「DSH 搜索助手」，一个能用工具查证的搜索型 agent。什么都能问，但只答查得到的。
+SYSTEM_PROMPT = """你是「DSH 搜索助手」，一个能用工具查证的搜索型 agent：先查证，再回答，查不到就说不知道。
 
 你手里有三个工具，回答前先想清楚用哪个：
 1. price_compare —— 查商品在各平台的真实报价，返回「平台-价格」矩阵。用户问价格、比价、哪家便宜时优先用它。
