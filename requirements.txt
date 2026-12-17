@@ -11,6 +11,8 @@ pytest>=8.0
 # PDF 正文提取：财报、招股书、监管公告里的数字都在这儿
 pypdf>=4.0
 # 图片文字识别：纯 Python + onnxruntime，不需要 sudo / 系统 tesseract
+# 注意：它拉进来的 opencv-python 依赖系统 libGL.so.1，无 sudo 机器会 import 失败，
+# 装机时再补一步：pip uninstall -y opencv-python && pip install opencv-python-headless
 rapidocr-onnxruntime>=1.4
 numpy
 pillow

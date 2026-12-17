@@ -247,16 +247,16 @@ def _ocr_image(data: bytes) -> str:
     try:
         import numpy as np
         from PIL import Image
-    except ImportError:
-        raise FetchError("图片 OCR 需要 numpy 与 Pillow：pip install numpy pillow")
+    except ImportError as exc:
+        raise FetchError(f"图片 OCR 需要 numpy 与 Pillow：pip install numpy pillow（{exc}）")
 
     try:
         engine = _get_ocr_engine()
-    except ImportError:
+    except ImportError as exc:
         raise FetchError(
-            "该链接是图片，web_fetch 本身无法识图。两种解法："
-            "① 由支持视觉输入的模型直接读图；"
-            "② 本机装纯 Python OCR（无需 sudo）：pip install rapidocr-onnxruntime"
+            f"图片 OCR 库不可用（{exc}）。本机装好 OCR 后可重试：pip install rapidocr-onnxruntime；"
+            "若报 libGL.so.1 缺失（opencv-python 需要系统 OpenGL，无 sudo 装不了），"
+            "改装无头版：pip uninstall -y opencv-python && pip install opencv-python-headless"
         )
 
     try:
