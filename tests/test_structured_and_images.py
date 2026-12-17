@@ -61,3 +61,86 @@ def test_tool_markup_detected():
     assert core._TOOL_MARKUP_RE.search(leak)
     assert core._TOOL_MARKUP_RE.search('<|tool▁calls▁begin|>')
     assert not core._TOOL_MARKUP_RE.search("这是正常的中文答案，包含 <b>加粗</b> 和 <div> 标签")
+
+
+import asyncio
+
+
+def _run(coro):
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+def _json_client(payload: str):
+    class _R:
+        status_code = 200
+        headers = {"content-type": "application/json; charset=utf-8"}
+        charset_encoding = "utf-8"
+        encoding = "utf-8"
+        url = "https://m.weibo.cn/api/statuses/show?id=1"
+        text = payload
+
+    class _C:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *a, **kw):
+            return _R()
+
+    return _C()
+
+
+def test_json_passthrough_keeps_body_beyond_6000(monkeypatch):
+    """微博接口 3 万字的 JSON：text / pic_infos 排在 6000 字之后，不能再被硬截丢。"""
+    pad = "x" * 8000
+    payload = ('{"visible":{"type":0},"created_at":"2026-09-04","junk":"' + pad +
+               '","text":"8月互动榜单前五名在这里，获奖名单见图",'
+               '"pic_infos":{"001":{"large":{"url":"https:\\/\\/wx1.sinaimg.cn\\/large\\/abc.jpg"}}}}')
+    monkeypatch.setattr(wf.httpx, "AsyncClient", lambda **kw: _json_client(payload))
+    monkeypatch.setattr(wf.settings, "fetch_backend", "local")
+    out = _run(wf.web_fetch("https://m.weibo.cn/api/statuses/show?id=1", max_chars=6000))
+    assert out["via"] == "local-json"
+    assert "互动榜单前五名" in out["text"]          # 正文没有被 6000 字截掉
+    assert out.get("images") == ["https://wx1.sinaimg.cn/large/abc.jpg"]  # 转义斜杠也认
+
+    short = core._condense(out["text"], "微博 互动榜 排名第一 粉丝昵称", budget=1200)
+    assert "互动榜单前五名" in short and "sinaimg" in short
+
+
+def test_short_api_text_prefers_richer_local(monkeypatch):
+    """DeepSeek reader 只抽到页脚（<600 字、没有日期）时，换本地解析再比信息量。"""
+    async def fake_api(url):
+        return "华南理工大学计算机学院", "地址：广州市天河区五山路 电话：020-8711xxxx " + "学院简介" * 30
+
+    class _Html:
+        status_code = 200
+        headers = {"content-type": "text/html; charset=utf-8"}
+        charset_encoding = "utf-8"
+        encoding = "utf-8"
+        url = "http://www2.scut.edu.cn/cs/22291/list.htm"
+        text = ("<html><body><ul>" + "".join(
+            f'<li><a href="/2024/09{i}/c1.htm">关于2024年9月{i}日教学安排的通知</a><span>2024-09-0{i}</span></li>'
+            for i in range(1, 7)) + "</ul></body></html>")
+
+    class _HtmlClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *a, **kw):
+            return _Html()
+
+    monkeypatch.setattr(wf.settings, "fetch_backend", "auto")
+    monkeypatch.setattr(wf, "_fetch_via_api", fake_api)
+    monkeypatch.setattr(wf.httpx, "AsyncClient", lambda **kw: _HtmlClient())
+    out = _run(wf.web_fetch("http://www2.scut.edu.cn/cs/22291/list.htm", max_chars=3000))
+    assert out["via"] == "local"
+    assert "2024-09-01" in out["text"]              # 日期清清楚楚，能逐条清点

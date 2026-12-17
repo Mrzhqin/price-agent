@@ -8,6 +8,3 @@ logs/
 .tmp/
 # 运行时产物：抓取缓存不该进仓库，种子表要保留
 data/cache.json
-
-# 本地备份目录
-.bak/

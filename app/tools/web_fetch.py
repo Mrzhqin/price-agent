@@ -336,6 +336,15 @@ def _extract_html_images(html: str, base_url: str, limit: int = 6) -> list[str]:
     return out
 
 
+_DATE_RE = re.compile(r"(?:20\d{2})\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}")
+
+
+def _text_score(text: str) -> float:
+    """粗评正文信息量：长度 + 日期出现次数。列表页（通知/榜单）的日期密度高，
+    第三方 reader 只抽到页脚/导航时日期为 0，即使字数差不多也能区分开。"""
+    return len(text) / 100.0 + 5.0 * len(_DATE_RE.findall(text))
+
+
 def _pack(url: str, title: str, text: str, via: str, max_chars: int, started: float) -> dict:
     """把一次成功的抓取打包成统一返回结构（正文一律按 max_chars 截断）。"""
     truncated = len(text) > max_chars
@@ -451,13 +460,14 @@ async def web_fetch(url: str, max_chars: int | None = None) -> dict:
     started = time.perf_counter()
 
     # auto：有 key 先走官方 API（返回 Markdown，比本地解析更干净），失败再回落
+    api_fallback: dict | None = None
     if settings.fetch_backend in ("auto", "deepseek"):
         got = await _fetch_via_api(url)
         if got is not None:
             title, text = got
             _clear_host_fail(url)
             truncated = len(text) > max_chars
-            return {
+            res = {
                 "url": url,
                 "status": 200,
                 "title": title,
@@ -468,7 +478,12 @@ async def web_fetch(url: str, max_chars: int | None = None) -> dict:
                 "via": "deepseek",
                 "elapsed_ms": int((time.perf_counter() - started) * 1000),
             }
-        if settings.fetch_backend == "deepseek":
+            # 正文过短（<600 字）时怀疑 reader 只抽到了页脚/导航（如动态栏目页），
+            # 先记下结果，再让本地解析试一次，谁的信息量分高用谁。
+            if len(text.strip()) >= 600 or settings.fetch_backend == "deepseek":
+                return res
+            api_fallback = res
+        elif settings.fetch_backend == "deepseek":
             raise FetchError("DeepSeek Fetch 没能返回正文（URL 不可用或被安全策略拒绝）")
 
     desktop_headers = {
@@ -493,6 +508,8 @@ async def web_fetch(url: str, max_chars: int | None = None) -> dict:
             break
 
     if resp is None or resp.status_code >= 400:
+        if api_fallback is not None:
+            return api_fallback
         detail = resp.status_code if resp is not None else f"{type(last_err).__name__}: {last_err}"
         # 换出口：本机这条网络栈被挡住了（403 / 超时 / 5xx），不代表页面本身拿不到。
         # 借第三方抓取服务的出口再试一次，成功就当普通正文返回，失败才认输。
@@ -560,6 +577,24 @@ async def web_fetch(url: str, max_chars: int | None = None) -> dict:
         raw = _strip_code_fence(resp.text)
         if not raw:
             raise FetchError(f"内容为空（{ctype or '未知'}）")
+        if route == "json":
+            # 结构化数据不能按 max_chars 硬切：JSON 的正文 text 和图片 pic_infos
+            # 往往排在 id / created_at 这些头部字段之后，截到 6000 字就把它们扔了，
+            # 后面再怎么压缩都只剩时间戳。这里放宽上限，交给 core 的 _condense_json
+            # 解析后按题干挑字段（最终回灌模型仍只有 1200 字）。
+            cap = max(max_chars, 30000)
+            imgs = _extract_image_urls(raw.replace("\\/", "/"))
+            return {
+                "url": str(resp.url),
+                "status": resp.status_code,
+                "title": "",
+                "chars": len(raw),
+                "truncated": len(raw) > cap,
+                **({"images": imgs} if imgs else {}),
+                "text": raw[:cap],
+                "via": "local-json",
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            }
         truncated = len(raw) > max_chars
         return {
             "url": str(resp.url),
@@ -568,7 +603,7 @@ async def web_fetch(url: str, max_chars: int | None = None) -> dict:
             "chars": len(raw),
             "truncated": truncated,
             "text": raw[:max_chars],
-            "via": f"local-{route}",
+            "via": "local-text",
             "elapsed_ms": int((time.perf_counter() - started) * 1000),
         }
 
@@ -578,6 +613,8 @@ async def web_fetch(url: str, max_chars: int | None = None) -> dict:
     title, text = extract_main_text(resp.text)
     links = _extract_links(resp.text, str(resp.url))
     images = _extract_html_images(resp.text, str(resp.url))
+    if api_fallback is not None and _text_score(api_fallback["text"]) >= _text_score(text):
+        return api_fallback
     truncated = len(text) > max_chars
     return {
         "url": str(resp.url),
