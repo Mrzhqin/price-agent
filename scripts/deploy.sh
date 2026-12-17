@@ -40,7 +40,12 @@ if command -v "$PY" >/dev/null 2>&1; then
   if "$PY" -c 'import sys;sys.exit(0 if sys.version_info>=(3,10) else 1)'; then
     ok "Python $VER"
   else
-    bad "Python $VER 版本过低，需要 >= 3.10"; NEED_PY=1
+    bad "Python $VER 版本过低，需要 >= 3.10"
+    echo "     不用升级系统 Python，用 conda 建一个新环境（你机器上有 conda）："
+    echo "       conda create -y -n dsh python=3.11"
+    echo "       conda activate dsh"
+    echo "       bash scripts/deploy.sh"
+    NEED_PY=1
   fi
 else
   bad "找不到 python3，先装：sudo apt install -y python3 python3-venv python3-pip"; NEED_PY=1
@@ -131,6 +136,8 @@ if [ "$MODE" = "systemd" ]; then
     bad "没有 systemctl，用普通模式：bash scripts/deploy.sh"; exit 1
   fi
   SVC=/etc/systemd/system/dsh-price-agent.service
+  # 必须写绝对路径：systemd 不读你的 conda 环境，写 python3 会跑回系统那个 3.8
+  PY_ABS=$(command -v "$PY")
   sudo tee "$SVC" >/dev/null <<EOF
 [Unit]
 Description=DSH 比价 agent
@@ -140,7 +147,7 @@ After=network.target
 Type=simple
 User=$USER
 WorkingDirectory=$(pwd)
-ExecStart=/usr/bin/env $PY -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
+ExecStart=$PY_ABS -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
 Restart=always
 RestartSec=5
 

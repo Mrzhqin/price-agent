@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 
 import httpx
@@ -35,13 +36,35 @@ def _loads(raw: str | None) -> dict:
         return {}
 
 
+def _platform_model(api_key: str) -> str:
+    """平台凭据里带着它指定的模型名，请求必须用这个名义发出去，否则网关按 key 路由时对不上。
+
+    凭据是 pf_ + base64，解开形如 preflight:<run>:<bench>:<n>:<ts>:<模型名>。
+    解不出可读内容就返回空串，退回本地配置——不做任何猜测。
+    """
+    if not api_key:
+        return ""
+    body = api_key[3:] if api_key.startswith("pf_") else api_key
+    for decoder in (base64.urlsafe_b64decode, base64.b64decode):
+        try:
+            raw = decoder(body + "=" * (-len(body) % 4)).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if ":" not in raw:
+            continue
+        candidate = raw.split(":")[-1].strip()
+        if candidate and all(31 < ord(ch) < 127 for ch in candidate):
+            return candidate
+    return ""
+
+
 class LLMClient:
     def __init__(
         self,
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
-        timeout: float = 60.0,
+        timeout: float = 45.0,   # 平台预检整轮只有 60 秒，单次请求不能独吞掉
         protocol: str | None = None,
     ) -> None:
         self.base_url = (base_url or settings.llm_base_url).rstrip("/")
@@ -63,7 +86,8 @@ class LLMClient:
 
     @property
     def available(self) -> bool:
-        return bool(self.api_key)
+        # key 必须是纯 ASCII：中文占位符、全角字符塞进来会让 httpx 在编码请求头时直接崩
+        return bool(self.api_key) and self.api_key.isascii()
 
     async def chat(self, messages: list[dict], tools: list[dict] | None = None) -> dict:
         """单轮补全，统一返回 {"content": str, "tool_calls": list(OpenAI 风格)}。"""
@@ -83,11 +107,12 @@ class LLMClient:
                     await asyncio.sleep(1.5)
         raise LLMError(f"模型调用失败：{last_err}")
 
-    # ---------- OpenAI 协议 ----------
+# ---------- OpenAI 协议 ----------
 
     async def _chat_openai(self, messages: list[dict], tools: list[dict] | None) -> dict:
+        # 平台下发的凭据里指定了模型名，优先用它；本地跑则用配置里的
         payload: dict = {
-            "model": self.model,
+            "model": _platform_model(self.api_key) or self.model,
             "messages": messages,
             "temperature": 0.2,
             "stream": False,
@@ -97,8 +122,20 @@ class LLMClient:
             payload["tool_choice"] = "auto"
 
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        url = f"{self.base_url}/chat/completions"
         async with httpx.AsyncClient(timeout=self.timeout) as c:
-            resp = await c.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
+            resp = await c.post(url, json=payload, headers=headers)
+
+        # 客户端转发的接口经常不认标准里的可选字段，被 400 打回来。
+        # 这里不直接失败，先摘掉 temperature / tool_choice 再试一次——这两个都不是必需的。
+        if resp.status_code == 400:
+            detail = resp.text[:300].lower()
+            if "temperature" in detail or "tool_choice" in detail or "unsupported" in detail:
+                payload.pop("temperature", None)
+                payload.pop("tool_choice", None)
+                async with httpx.AsyncClient(timeout=self.timeout) as c:
+                    resp = await c.post(url, json=payload, headers=headers)
+
         if resp.status_code >= 400:
             raise LLMError(f"HTTP {resp.status_code}: {resp.text[:200]}")
 
@@ -110,7 +147,7 @@ class LLMClient:
     async def _chat_anthropic(self, messages: list[dict], tools: list[dict] | None) -> dict:
         system, converted = to_anthropic_messages(messages)
         payload: dict = {
-            "model": self.model,
+            "model": _platform_model(self.api_key) or self.model,
             "max_tokens": settings.llm_max_tokens,  # Anthropic 协议里这个字段必填
             "messages": converted,
         }
@@ -217,15 +254,38 @@ def from_anthropic_response(data: dict) -> dict:
 
 
 def parse_arguments(raw: str | None) -> dict:
-    """模型给的工具参数是字符串，偶发会包一层 ```json，这里做容错。"""
+    """模型给的工具参数做容错。
+
+    客户端转发的接口不总是守 OpenAI 规范，实测会遇到三种脏数据：
+      1) 参数直接给成 dict（规范里应该是 JSON 字符串）；
+      2) 包一层 ```json 代码块；
+      3) JSON 前后带一句客套话（"好的，我来查一下 {...}"）。
+    三种都兜住；实在解析不出来就返回空 dict，让工具自己报参数缺失。
+    """
+    if isinstance(raw, dict):
+        return raw
     if not raw:
         return {}
-    text = raw.strip()
+    text = str(raw).strip()
+
     if text.startswith("```"):
         text = text.strip("`")
         if text.startswith("json"):
             text = text[4:]
+        text = text.strip()
+
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
     except json.JSONDecodeError:
-        return {}
+        pass
+
+    # 兜底：从一段话里抠出第一个完整的 {...}
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        try:
+            parsed = json.loads(text[start:end + 1])
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            pass
+    return {}

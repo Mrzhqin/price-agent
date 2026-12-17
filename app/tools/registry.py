@@ -37,7 +37,7 @@ class Tool:
         }
 
 
-async def _tool_web_search(query: str, top_k: int = 8) -> dict:
+async def _tool_web_search(query: str, top_k: int = 6) -> dict:
     return await web_search(query, top_k=top_k)
 
 
@@ -401,7 +401,7 @@ def _query_specs(product: str) -> list[str]:
     """从用户的提问里拎出硬性规格：容量（128GB/256G）和屏幕尺寸（11英寸/13寸）。
 
     注意不能先去掉空格：「iPhone 16 128G」去掉空格会变成 16128G，
-    正则支持 \s* 已经够了。
+    正则里的空白匹配已经能跨过空格。
     """
     text = (product or "").lower()
     specs: list[str] = []
@@ -644,7 +644,11 @@ TOOLS: dict[str, Tool] = {
         ),
         Tool(
             name="web_fetch",
-            description="抓取指定 URL 的网页正文，自动剥离导航/广告/脚本，返回标题与纯文本。需要读某个页面的具体内容时调用。",
+            description=(
+                "抓取指定 URL，返回正文纯文本，同时返回页面内链接列表 links（文档类排在前面）。"
+                "读某个页面的具体内容时调用；当答案藏在正式文件里（年报、公告、白皮书、法规、榜单等）时，"
+                "先抓发布方的列表页，再从 links 里挑原文直链继续抓。图片链接无法读取正文。"
+            ),
             parameters={
                 "type": "object",
                 "properties": {

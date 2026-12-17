@@ -12,7 +12,11 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$HERE"
+# 不切目录：harness-bench 会在独立临时目录启动，轨迹/产物要写在该目录；
+# 项目目录只加进 PYTHONPATH，保证 -m app.cli 能找到包。
+export PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}"
+# 服务器 locale 多为 C/ASCII，不设这个输出中文会崩
+export PYTHONIOENCODING=utf-8
 
 PY=""
 for base in "${CONDA_BASE:-}" "$HOME/anaconda3" "$HOME/miniconda3" "$HOME/miniforge3"; do

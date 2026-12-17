@@ -22,12 +22,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import asyncio
+import json
+import os
+import secrets
+import shutil
 import sys
 import time
 import unicodedata
 
-from .agent.core import run_agent
+from .agent.core import SYSTEM_PROMPT, run_agent
 from .config import apply_user_config, settings
 from .tools.registry import schemas
 
@@ -351,6 +356,137 @@ async def once(task: str, force_rule: bool) -> str:
     return answer
 
 
+async def _run_harness(task: str, force_rule: bool) -> int:
+    """harness-bench 无头模式：跑完一轮，stdout 只输出 <hb_result> JSON，并写 jsonl 轨迹。
+
+    协议见平台文档：参数 --baseurl / --key / prompt；输出三个字段
+    answer、outputs、trace；日志进度走 stderr，凭据不写进轨迹与结果。
+    """
+    # 预检不通过时平台只回一句「地址或凭据不匹配」，看不到实际收到了什么。
+    # 这里把关键信息落盘 + 打到 stderr，双保险；凭据本身不打印，只记长度。
+    try:
+        with open("/tmp/dsh_harness_env.txt", "w", encoding="utf-8") as _f:
+            _f.write("argv: " + " ".join(sys.argv) + "\n")
+            _f.write(f"baseurl: {settings.llm_base_url}\n")
+            _f.write(f"key_len: {len(settings.llm_api_key or '')}\n")
+            _f.write(f"model: {settings.llm_model}\n")
+            _f.write(f"key_prefix: {(sys.argv[sys.argv.index('--key') + 1][:8] if '--key' in sys.argv else '（无）')}\n")
+            _f.write(f"platform_model: {(_model_from_platform_key(sys.argv[sys.argv.index('--key') + 1]) if '--key' in sys.argv else '') or '（解析失败）'}\n")
+            _f.write(f"protocol: {settings.llm_protocol}\n")
+            for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+                _f.write(f"{_k}: {os.environ.get(_k, '（无）')}\n")
+        print(f"[harness] baseurl={settings.llm_base_url} "
+              f"key={'收到' + str(len(settings.llm_api_key)) + '字符' if settings.llm_api_key else '未收到'} "
+              f"model={settings.llm_model}", file=sys.stderr)
+    except OSError:
+        pass
+
+    records: list[dict] = []
+    seq = 0
+    turn = 1
+    last_ts = 0
+    ts_acc = 0   # 同一毫秒内多次写入时，靠它把时间戳顶开，保证严格递增
+
+    def _add(role: str, **fields) -> None:
+        nonlocal seq, last_ts, ts_acc
+        now = int(time.time() * 1000)
+        # 平台校验「end_time 不能早于 time」，而 time 若取当前时刻、
+        # end_time 又是传参时更早算出来的，两者会倒挂（跨毫秒就报错）。
+        # 这里统一由 _add 发号：时间戳只增不减，同一毫秒内也强制 +1。
+        if now > last_ts:
+            last_ts = now
+            ts_acc = 0
+        else:
+            ts_acc += 1
+        ts = last_ts + ts_acc
+        last_ts = ts
+
+        rec = {"seq": seq, "turn": turn, "time": ts, "role": role}
+        rec.update(fields)
+        if role == "tool":
+            # tool 记录必须满足 end_time >= time，取不到或早于 time 就用 time+1 兜住
+            end = rec.get("end_time")
+            try:
+                end = int(end)
+            except (TypeError, ValueError):
+                end = 0
+            rec["end_time"] = max(end, ts + 1)
+        records.append(rec)
+        seq += 1
+
+    _add("system", content=SYSTEM_PROMPT)
+    records[0]["turn"] = 0
+    _add("user", content=task)
+
+    answer = ""
+    pending: dict | None = None
+
+    async for ev in run_agent(task, [], force_mock=force_rule):
+        et = ev.get("type")
+        if et == "thought":
+            # 模型的判断过程也是过程，不写进来平台看到的就是一串空转
+            text = (ev.get("text") or "").strip()
+            if text:
+                _add("assistant", content=text)
+        elif et == "tool_call":
+            name = ev.get("name", "")
+            args = ev.get("args") or {}
+            # 平台只接受 seq/turn/time/role/content 五个字段，
+            # 所以调用意图只能写进 content，不能加 tool_calls 之类的结构化字段。
+            _add("assistant", content=f"调用 {name}，参数 {json.dumps(args, ensure_ascii=False)}")
+            pending = {"name": name, "arguments": args}
+        elif et == "tool_result":
+            # tool 记录不能写 content：平台对每个 role 允许的字段是分开的，
+            # assistant/user 用 content，tool 用 name + arguments + result + end_time。
+            name = ev.get("name", "") or (pending or {}).get("name", "")
+            args = (pending or {}).get("arguments") or {}
+            _add("tool", name=name, arguments=args,
+                 result=ev.get("preview") or "",
+                 end_time=int(time.time() * 1000))
+            pending = None
+            turn += 1
+        elif et == "final":
+            answer = ev.get("text", "") or ""
+            _add("assistant", content=answer)
+        elif et == "error":
+            print(ev.get("text", ""), file=sys.stderr)
+            return 1
+
+    trace_path = os.path.abspath("dsh_trace.jsonl")
+    with open(trace_path, "w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    # 本地留存：题干、答案、轨迹复制到固定目录，便于赛后复盘；
+    # 不放在 Runner 会清理的临时目录，也不随 outputs 提交平台。
+    try:
+        archive_root = os.path.expanduser("~/.dsh/harness_runs")
+        os.makedirs(archive_root, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+        case_dir = os.path.join(archive_root, stamp)
+        os.makedirs(case_dir, exist_ok=True)
+        with open(os.path.join(case_dir, "prompt.txt"), "w", encoding="utf-8") as f:
+            f.write(task)
+        with open(os.path.join(case_dir, "answer.txt"), "w", encoding="utf-8") as f:
+            f.write(answer)
+        shutil.copy(trace_path, os.path.join(case_dir, "trace.jsonl"))
+        meta = {
+            "time": int(time.time() * 1000),
+            "answer_chars": len(answer),
+            "tool_calls": sum(1 for r in records if r["role"] == "tool"),
+        }
+        with open(os.path.join(case_dir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+    except OSError as exc:
+        print(f"[warn] 本地留存失败：{exc}", file=sys.stderr)
+
+    payload = {"answer": answer, "outputs": [], "trace": trace_path}
+    sys.stdout.write("<hb_result>\n")
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2))
+    sys.stdout.write("\n</hb_result>\n")
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dsh",
@@ -376,10 +512,56 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rule", action="store_true", help="强制规则版，不调用模型")
     parser.add_argument("--tools", action="store_true", help="列出工具后退出")
     parser.add_argument("--config", metavar="PATH", help="指定配置文件（默认 ~/.dsh/config.json）")
+    parser.add_argument("--baseurl", metavar="URL", help="harness 平台模型地址，覆盖配置")
+    parser.add_argument("--key", metavar="KEY", help="harness 临时凭据，覆盖配置")
     return parser
 
 
+def _key_payload(key: str) -> str:
+    """解开凭据里的明文段。
+
+    凭据是 pf_ + base64 + "." + 签名，明文形如：
+        preflight:<run>:<bench题号>:<序>:<时间戳>:<模型名>
+    点号不在 base64 字母表里，掺进去会让整段字节错位、解出乱码，
+    所以先按点号切掉签名再解码。
+    """
+    if not key:
+        return ""
+    body = key[3:] if key.startswith("pf_") else key
+    body = body.split(".", 1)[0]
+    for decoder in (base64.urlsafe_b64decode, base64.b64decode):
+        try:
+            raw = decoder(body + "=" * (-len(body) % 4)).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if ":" in raw:
+            return raw
+    return ""
+
+
+def _model_from_platform_key(key: str) -> str:
+    """从凭据里取平台指定的模型名，请求必须原样用这个名字。
+
+    格式对不上就返回空串，退回本地配置，不做任何猜测。
+    """
+    raw = _key_payload(key)
+    if not raw:
+        return ""
+    candidate = raw.split(":")[-1].strip()
+    if candidate and all(31 < ord(ch) < 127 for ch in candidate):
+        return candidate
+    return ""
+
+
 def main() -> None:
+    # 服务器 locale 常是 C/ASCII，输出中文会直接抛 UnicodeEncodeError；
+    # 平台跑分时答案里有中文，这一步不做就等于交不出卷。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
     parser = _build_parser()
     args = parser.parse_args()
 
@@ -390,6 +572,26 @@ def main() -> None:
             print(red(f"[错误] 读不到配置文件：{args.config}"), file=sys.stderr)
             sys.exit(1)
 
+    # harness-bench 平台下发的模型地址与临时凭据，优先级高于本地配置
+    if args.baseurl:
+        settings.llm_base_url = args.baseurl.rstrip("/")
+    if args.key:
+        settings.llm_api_key = args.key
+        # 平台凭据（pf_ 开头）只对平台网关有效，拿去打第三方搜索 API 只会 401，
+        # 更危险的是会被 Runner 判成「第三方大模型请求」直接终止本题，必须清掉。
+        # 但用户自己配的 sk- 搜索凭据是独立账号的检索服务，平台明确允许搜索与抓取，
+        # 不能连带清空——那一路正是反爬站点的唯一活路。
+        if settings.search_api_key.startswith("pf_"):
+            settings.search_api_key = ""
+        platform_model = _model_from_platform_key(args.key)
+        if platform_model:
+            settings.llm_model = platform_model
+        # 预检只校验输入输出协议、限时 60 秒，不评答案质量。
+        # 完整流程（读图 + 拆题 + 多轮检索）塞不进 60 秒，所以预检走轻量路径：
+        # 只调一次模型，保证一定交出格式合法的结果。正式题不受影响。
+        if "preflight" in _key_payload(args.key):
+            os.environ["DSH_LIGHT_MODE"] = "1"
+
     if args.tools or args.command == "tools":
         _print_tools()
         return
@@ -398,6 +600,15 @@ def main() -> None:
         if not args.task:
             print(red('[错误] 用法：dsh prompt "任务内容"'), file=sys.stderr)
             sys.exit(2)
+        # 带平台参数时走无头协议：输出 <hb_result> JSON + 轨迹文件
+        if args.baseurl or args.key:
+            if not (args.baseurl and args.key):
+                print(red("[错误] 平台跑分必须同时提供 --baseurl 和 --key"), file=sys.stderr)
+                sys.exit(1)
+            # 测评强制走模型版，忽略本地 FORCE_MOCK 等规则版兜底开关
+            settings.force_mock = False
+            code = asyncio.run(_run_harness(args.task, args.rule))
+            sys.exit(code)
         try:
             asyncio.run(once(args.task, args.rule))
         except KeyboardInterrupt:

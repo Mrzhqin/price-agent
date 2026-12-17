@@ -19,6 +19,7 @@ import base64
 import hashlib
 import html
 import random
+import re
 import time
 import urllib.parse
 from dataclasses import asdict, dataclass
@@ -227,6 +228,111 @@ def _url_key(url: str) -> str:
     return (p.netloc + p.path).lower()
 
 
+# ---------- 召回质量守卫 ----------
+# 中文专名（例如「赵泠」）在部分引擎的词库里没有，会被切成高频单字（「赵」），
+# 命中的全是字典条目。这类结果看着「有 5 条」，实际和问题毫无关系，
+# 直接喂给模型只会把它引向错误方向。所以先判定召回是否跑偏，偏了就换打法重搜一次。
+_DICT_TITLE_RE = re.compile(
+    r"汉语汉字|漢典|汉典|新华字典|康熙字典|字典|词典|拼音|部首|笔顺|"
+    r"的意思与?解释|造字本义|汉字演变|怎么读|读音"
+)
+_DICT_HOST_HINTS = ("zdic.net", "hydcd.com", "hanyuguoxue.com", "cidianwang", "dict.")
+_TERM_RE = re.compile(r"[\u4e00-\u9fa5A-Za-z0-9]{2,}")
+# 疑问词和泛化词不代表检索主体，参与覆盖率计算只会误判
+_STOP_TERMS = {
+    "什么", "如何", "怎么", "多少", "哪个", "哪些", "请问", "帮我", "一下",
+    "查询", "搜索", "介绍", "相关", "问题", "答案", "信息", "最新", "现在",
+}
+
+
+def _primary_terms(query: str) -> list[str]:
+    """挑出 query 里最可能代表检索主体的词，疑问词不参与判定。"""
+    terms = [t for t in _TERM_RE.findall(query or "") if t.lower() not in _STOP_TERMS]
+    return terms[:2]
+
+
+def _assess(query: str, hits: list[SearchHit]) -> dict:
+    """判断这次召回是否跑偏：主体词压根没出现，或者结果全是字典释义。"""
+    if not hits:
+        return {"verdict": "empty", "reason": "没有返回任何结果"}
+
+    blob = " ".join(f"{h.title} {h.snippet} {h.url}" for h in hits).lower()
+    terms = _primary_terms(query)
+    missed = [t for t in terms if t.lower() not in blob]
+
+    dict_hits = sum(
+        1 for h in hits
+        if _DICT_TITLE_RE.search(h.title or "")
+        or any(d in (h.domain or "").lower() for d in _DICT_HOST_HINTS)
+    )
+    dict_ratio = dict_hits / len(hits)
+
+    if terms and len(missed) == len(terms):
+        return {
+            "verdict": "degraded",
+            "reason": f"结果里完全没出现主体词「{'、'.join(missed)}」，检索词疑似被拆散",
+        }
+    if dict_ratio >= 0.6:
+        return {
+            "verdict": "degraded",
+            "reason": f"{dict_hits}/{len(hits)} 条命中是字典释义，不是目标内容",
+        }
+    return {"verdict": "ok", "reason": ""}
+
+
+def _degrade_variant(query: str) -> str:
+    """跑偏后的换打法：主体词加引号强制整体匹配，同时排掉字典站。
+
+    只对含中文的检索生效——英文/拼音按空格分词，本来就不会被拆成单字，
+    硬加引号只会收窄召回。返回空串表示「不换打法」。
+    """
+    if not re.search(r"[\u4e00-\u9fa5]", query):
+        return ""
+
+    base = query.strip()
+    terms = _primary_terms(base)
+    if terms:
+        head = terms[0]
+        if f'"{head}"' not in base and f"“{head}”" not in base:
+            rest = base.replace(head, "", 1).strip()
+            base = f'"{head}" {rest}'.strip()
+    excludes = " ".join(
+        f"-site:{d}" for d in ("baike.baidu.com", "zdic.net", "hydcd.com", "hanyuguoxue.com")
+    )
+    return f"{base} {excludes}".strip()
+
+
+def _dedupe(hits: list[SearchHit], top_k: int) -> list[SearchHit]:
+    seen: set[str] = set()
+    out: list[SearchHit] = []
+    for h in hits:
+        key = _url_key(h.url)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(h)
+        if len(out) >= top_k:
+            break
+    return out
+
+
+def _strip_dictionary(hits: list[SearchHit]) -> list[SearchHit]:
+    """本地剔除明确的字典条目。
+
+    引擎的 -site: 语法在它自己的降级页上经常不生效（实测照样返回汉典、汉语国学），
+    所以排除只能自己做。百度百科要留着——它的正常词条是有用的，
+    只有标题里带「汉语汉字 / 汉典 / 拼音 / 意思与解释」这类才算字典条目。
+    """
+    keep: list[SearchHit] = []
+    for h in hits:
+        if _DICT_TITLE_RE.search(h.title or ""):
+            continue
+        if any(d in (h.domain or "").lower() for d in _DICT_HOST_HINTS):
+            continue
+        keep.append(h)
+    return keep
+
+
 # 官方 API 的结果经过自研引擎排序，比抓页解析更可信，融合时给一点权重
 _ENGINE_WEIGHT = {"deepseek": 1.6, "bing": 1.0, "so360": 1.0}
 
@@ -364,6 +470,47 @@ async def web_search(query: str, top_k: int | None = None, engine: str = "auto")
 
     used = [eng for eng, hits in pairs if hits]
     merged = _fuse(pairs, top_k)
+
+    quality = _assess(query, merged)
+
+    # 召回跑偏时（专名被切成单字、结果全是字典释义）换一种打法再搜一次。
+    # 这是通用兜底：不针对任何具体题目，只要主体词完全没出现就会触发。
+    if quality.get("verdict") == "degraded" and engine in ("auto", "bing"):
+        alt = _degrade_variant(query)
+        if alt and alt != query:
+            try:
+                _, alt_hits = await _fetch_engine("bing", alt)
+            except Exception:  # 解析异常不该让整次检索失败
+                alt_hits = []
+            if alt_hits:
+                alt_quality = _assess(query, alt_hits)
+                if alt_quality.get("verdict") == "ok":
+                    merged = _dedupe(alt_hits + merged, top_k)
+                    used = [*used, "bing-retry"]
+                    quality = {
+                        **alt_quality,
+                        "retried": True,
+                        "note": f"原检索跑偏（{quality['reason']}），已改用「{alt}」重搜",
+                    }
+                else:
+                    quality = {
+                        **quality,
+                        "retried": True,
+                        "note": f"原检索跑偏，换打法后仍不理想：{alt_quality.get('reason', '')}",
+                    }
+            else:
+                quality = {
+                    **quality,
+                    "retried": True,
+                    "note": "原检索跑偏，换打法重搜没有拿到结果",
+                }
+
+    # 引擎的 -site: 排除在降级页上常失效，最后再本地过滤一遍字典噪音。
+    # 过滤后剩得太少，说明整批都是噪音，保留原样、由 quality 标记告诉模型不可信。
+    cleaned = _strip_dictionary(merged)
+    if len(cleaned) >= 2:
+        merged = cleaned
+
     # 引擎摘要里常带 HTML 实体（&#x4E2D;、&amp;、&nbsp;），不还原会原样出现在回答里
     for h in merged:
         h.title = html.unescape(h.title)
@@ -374,6 +521,7 @@ async def web_search(query: str, top_k: int | None = None, engine: str = "auto")
         "engines_used": used,
         "fusion": "rrf" if engine == "auto" else "single",
         "count": len(merged),
+        "quality": quality,
         "elapsed_ms": int((time.perf_counter() - started) * 1000),
         "results": [h.to_dict() for h in merged],
     }

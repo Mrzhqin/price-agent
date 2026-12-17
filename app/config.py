@@ -93,7 +93,7 @@ class Settings:
     llm_model: str = _val("LLM_MODEL", *_MODEL_KEYS, default="deepseek-chat")
     # auto 会按 base_url 里的关键字判断；Claude Code 那类网关请显式写 anthropic
     llm_protocol: str = _val("LLM_PROTOCOL", *_PROTOCOL_KEYS, default="auto")
-    llm_max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "2048"))
+    llm_max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "3072"))
     # 没有 API Key 时自动切到内置规则版 agent，保证课堂演示不翻车
     force_mock: bool = os.getenv("FORCE_MOCK", "0") == "1"
 
@@ -107,14 +107,20 @@ class Settings:
     # auto = 有 key 先走 API、失败回落本地；local = 只用本地抓取；deepseek = 只用 API
     fetch_backend: str = os.getenv("FETCH_BACKEND", "auto")
 
+    # ---- 第三方抓取出口（可选）----
+    # 本质是一个「换出口」能力：本机直连被 403 / 超时挡住时，借别人的出口再抓一次。
+    # 只在前面几级出口都失败后才调用，避免烧额度。
+    firecrawl_api_key: str = os.getenv("FIRECRAWL_API_KEY", "").strip()
+    firecrawl_base: str = os.getenv("FIRECRAWL_BASE", "https://api.firecrawl.dev").rstrip("/")
+
     # ---- 抓取限流（小内存机器的保命参数）----
     http_timeout: float = float(os.getenv("HTTP_TIMEOUT", "15"))
     max_concurrency: int = int(os.getenv("MAX_CONCURRENCY", "4"))
     max_fetch_chars: int = int(os.getenv("MAX_FETCH_CHARS", "6000"))
-    search_top_k: int = int(os.getenv("SEARCH_TOP_K", "10"))
+    search_top_k: int = int(os.getenv("SEARCH_TOP_K", "5"))
 
     # ---- Agent ----
-    max_steps: int = int(os.getenv("AGENT_MAX_STEPS", "8"))
+    max_steps: int = int(os.getenv("AGENT_MAX_STEPS", "10"))
 
     # ---- 配置来源（/mode 里显示用）----
     config_file: str = os.getenv("DSH_CONFIG") or (DEFAULT_USER_CONFIG if _UC else "")

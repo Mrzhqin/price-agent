@@ -6,3 +6,11 @@ lxml>=5.2
 python-dotenv>=1.0
 pydantic-settings>=2.4
 pytest>=8.0
+
+# —— 跑分加分项（可选，装不上会自动降级，不影响主流程）——
+# PDF 正文提取：财报、招股书、监管公告里的数字都在这儿
+pypdf>=4.0
+# 图片文字识别：纯 Python + onnxruntime，不需要 sudo / 系统 tesseract
+rapidocr-onnxruntime>=1.4
+numpy
+pillow
